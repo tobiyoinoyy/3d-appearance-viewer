@@ -137,6 +137,7 @@ const state = {
   laptopLid: null,
   modelDetailGroup: null,
   modelLoadToken: 0,
+  modelId: null,
   modelUrl: DEFAULT_MODEL_URL,
   modelObjectUrl: null,
   sourceLabel: 'SPU-iPhone17Pro.glb',
@@ -167,6 +168,7 @@ const state = {
   pendingSkuId: null,
   skuSets: [],
   skuSetById: new Map(),
+  modelSkuStates: new Map(),
   activeSkuId: null,
   skuCache: new Map(),
   skuCacheClock: 0,
@@ -1242,9 +1244,12 @@ async function ensureSkuTextures(group, token, onProgress = () => {}) {
 async function activateSkuSet(id) {
   const group = state.skuSetById.get(id);
   if (!group) return;
+  const modelId = state.modelId;
+  const saved = modelId ? state.modelSkuStates.get(modelId) : null;
   if (state.activeSkuId === id) {
     const cached = skuCacheEntryFor(id);
     if (cached?.loaded) {
+      if (saved) saved.activeSkuId = id;
       touchSkuCache(cached);
       renderSkuPanel();
       return;
@@ -1252,6 +1257,7 @@ async function activateSkuSet(id) {
   }
   const token = ++state.batchToken;
   state.pendingSkuId = id;
+  if (saved) saved.activeSkuId = id;
   setBatchBusy(true);
 
   renderSkuPanel();
@@ -1261,6 +1267,7 @@ async function activateSkuSet(id) {
     if (token !== state.batchToken) return;
     applySkuTextureSet(group, entry);
     state.activeSkuId = id;
+    if (saved) saved.activeSkuId = id;
     detailWindow.setGroup(group);
     hideError();
     setLoadState(`${group.label} · 贴图已就绪`, 'ready');
@@ -1271,6 +1278,7 @@ async function activateSkuSet(id) {
     renderSkuPanel();
   } catch (error) {
     if (error?.code !== 'SKU_CANCELLED') {
+      if (saved && modelId === state.modelId) saved.activeSkuId = state.activeSkuId;
       showError(error);
       group.results?.forEach((result) => {
         if (result.status === 'pending') {
@@ -1305,6 +1313,17 @@ function clearSkuState({ restore = true } = {}) {
   renderSkuPanel();
 }
 
+async function restoreModelSkuState(saved) {
+  if (!saved?.skuSets?.length) return;
+  const targetsByFace = new Map(MATERIAL_FACE_ORDER.map((face) => [face, getBatchTargetRecords(face)]));
+  saved.skuSets.forEach((group) => classifySkuGroup(group, targetsByFace));
+  state.skuSets = saved.skuSets;
+  state.skuSetById = new Map(saved.skuSets.map((group) => [group.id, group]));
+  const targetId = saved.activeSkuId && state.skuSetById.has(saved.activeSkuId) ? saved.activeSkuId : null;
+  if (targetId) await activateSkuSet(targetId);
+  else renderSkuPanel();
+}
+
 async function handleBatchFiles(fileList) {
   const files = Array.from(fileList || [])
     .filter(isImageFile)
@@ -1313,6 +1332,7 @@ async function handleBatchFiles(fileList) {
   // A new import replaces the previous SKU library. Restore active SKU slots
   // first, then release all cached GPU textures before retaining new files.
   clearSkuState({ restore: true });
+  if (state.modelId) state.modelSkuStates.delete(state.modelId);
   if (!files.length) {
     setBatchBusy(false);
     showError('没有找到可导入的图片，请选择包含图片的文件夹。');
@@ -1326,6 +1346,9 @@ async function handleBatchFiles(fileList) {
   groups.forEach((group) => classifySkuGroup(group, targetsByFace));
   state.skuSets = groups;
   state.skuSetById = new Map(groups.map((group) => [group.id, group]));
+  if (state.modelId) {
+    state.modelSkuStates.set(state.modelId, { skuSets: groups, activeSkuId: groups[0]?.id || null });
+  }
 
   renderSkuPanel();
 
@@ -1336,6 +1359,7 @@ async function handleBatchFiles(fileList) {
 
 function resetMaterialTextures() {
   clearTextureImport();
+  if (state.modelId) state.modelSkuStates.delete(state.modelId);
   state.materialRecords.forEach((record) => {
     TEXTURE_SLOTS.forEach(({ key }) => {
       const current = record.material[key];
@@ -1656,7 +1680,7 @@ function clearCurrentModel() {
   renderSceneTree();
 }
 
-async function loadModel(url, sourceLabel = basename(url), revokeAfter = false) {
+async function loadModel(url, sourceLabel = basename(url), revokeAfter = false, modelId = state.modelId) {
   const loadToken = ++state.modelLoadToken;
   hideError();
   setLoadState('读取模型…', 'busy');
@@ -1709,6 +1733,9 @@ async function loadModel(url, sourceLabel = basename(url), revokeAfter = false) 
     if (revokeAfter) {
       if (state.modelObjectUrl && state.modelObjectUrl !== url) URL.revokeObjectURL(state.modelObjectUrl);
       state.modelObjectUrl = url;
+    }
+    if (modelId && state.modelSkuStates.has(modelId)) {
+      await restoreModelSkuState(state.modelSkuStates.get(modelId));
     }
   } catch (error) {
     if (loadToken !== state.modelLoadToken) return;
@@ -1821,7 +1848,7 @@ function wireEvents() {
     }
     dom.dropZone.classList.remove('is-dragging');
   }));
-  dom.reloadButton.addEventListener('click', () => loadModel(state.modelUrl, state.sourceLabel));
+  dom.reloadButton.addEventListener('click', () => loadModel(state.modelUrl, state.sourceLabel, false, state.modelId));
   dom.resetViewButton.addEventListener('click', resetView);
   dom.frameViewButton.addEventListener('click', frameView);
   dom.gridButton.addEventListener('click', () => {
@@ -1887,7 +1914,13 @@ async function init() {
   dom.footerSize.textContent = formatFileSize(state.sourceSize);
   requestAnimationFrame(animate);
   library = await createModelLibrary({
-    onCatalog: (catalog) => { spus = catalog.models; },
+    onCatalog: (catalog) => {
+      spus = catalog.models;
+      const validIds = new Set(spus.map((spu) => spu.id));
+      for (const id of state.modelSkuStates.keys()) {
+        if (!validIds.has(id)) state.modelSkuStates.delete(id);
+      }
+    },
     onSelect: selectSpu,
     onEmpty: showEmptyLibrary,
   });
@@ -1898,6 +1931,7 @@ async function init() {
 
 function showEmptyLibrary(categoryLabel) {
   state.modelLoadToken += 1;
+  state.modelId = null;
   clearCurrentModel();
   state.modelUrl = null;
   state.sourceLabel = '';
@@ -1926,6 +1960,7 @@ function selectSpu(spu) {
   if (!spu) return;
   if (state.modelObjectUrl) URL.revokeObjectURL(state.modelObjectUrl);
   state.modelObjectUrl = null;
+  state.modelId = spu.id;
   state.modelUrl = spu.url;
   state.sourceLabel = spu.file;
   state.sourceSize = spu.bytes;
@@ -1937,7 +1972,7 @@ function selectSpu(spu) {
   address.searchParams.set('model', spu.id);
   history.replaceState(null, '', address);
   clearCurrentModel();
-  loadModel(spu.url, spu.file);
+  loadModel(spu.url, spu.file, false, spu.id);
 }
 
 function updateTextureSourceUI() {

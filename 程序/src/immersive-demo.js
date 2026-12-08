@@ -4,6 +4,9 @@ import { DemoGesture } from './immersive-gestures.js';
 import { demoScreens } from './immersive-screens.js';
 import './immersive-demo.css';
 
+const LOADING_SHOW_DELAY_MS = 500;
+const LOADING_DURATIONS = [1000, 2000, 3000];
+
 // Imported models may face opposite directions. Read the actual back material
 // triangles instead of assuming +Z/-Z means the back for every GLB.
 function backDirection(root, side = -.38) {
@@ -42,20 +45,57 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
   dialog.setAttribute('aria-label', '沉浸式演示');
   dialog.innerHTML = `
     <div class="demo-tools">
-      <span>沉浸式演示</span>
+      <span class="demo-tools-title">沉浸式演示</span>
       <select aria-label="演示 SKU"></select>
+      <div class="demo-tools-divider" aria-hidden="true"></div>
+      <div class="demo-loading-config" data-enabled="true">
+        <div class="demo-loading-row">
+          <span>模拟 Loading</span>
+          <button type="button" class="demo-switch" id="demo-loading-toggle" role="switch" aria-checked="true" aria-label="开关 Loading 动效"></button>
+        </div>
+        <div class="demo-duration-group" role="group" aria-label="Loading 时长">
+          ${LOADING_DURATIONS.map(ms => `<button type="button" class="demo-duration-btn" data-loading-ms="${ms}" aria-pressed="${ms === 2000}">${ms / 1000}s</button>`).join('')}
+        </div>
+        <p class="demo-loading-hint">前 0.5s 不展示切图，之后展示动效</p>
+      </div>
+      <div class="demo-tools-divider" aria-hidden="true"></div>
       <button type="button" class="demo-exit">返回工作台</button>
     </div>
-    <div class="demo-phone" data-screen="list" data-tab="model">${demoScreens}</div>`;
+    <div class="demo-device">
+      <span class="demo-btn demo-btn-action" aria-hidden="true"></span>
+      <span class="demo-btn demo-btn-vol-up" aria-hidden="true"></span>
+      <span class="demo-btn demo-btn-vol-down" aria-hidden="true"></span>
+      <span class="demo-btn demo-btn-power" aria-hidden="true"></span>
+      <span class="demo-btn demo-btn-camera" aria-hidden="true"></span>
+      <div class="demo-phone" data-screen="detail" data-hero="photo" data-tab="model" data-photo-view="overview">
+        ${demoScreens}
+        <div class="demo-island" aria-hidden="true"></div>
+      </div>
+      <div class="demo-touch-cursor" aria-hidden="true"><span></span></div>
+    </div>`;
   document.body.append(dialog);
   const app = document.querySelector('#app');
+  const device = dialog.querySelector('.demo-device');
+  const touchCursor = dialog.querySelector('.demo-touch-cursor');
   const phone = dialog.querySelector('.demo-phone');
   const host = dialog.querySelector('.demo-model');
   const renderLayer = dialog.querySelector('.demo-renderer');
   const select = dialog.querySelector('select');
+  const tools = dialog.querySelector('.demo-tools');
+  const loadingConfig = dialog.querySelector('.demo-loading-config');
+  const loadingToggle = dialog.querySelector('#demo-loading-toggle');
+  const durationButtons = [...dialog.querySelectorAll('.demo-duration-btn')];
   const find = selector => phone.querySelector(selector);
-  const list = find('.demo-list');
   const detail = find('.demo-detail');
+  const detailActions = find('.demo-detail-actions');
+  const heroPill = find('.demo-hero-pill');
+  const photoActionBtn = find('[data-hero-action="photo"]');
+  const modelActionBtn = find('[data-hero-action="model"]');
+  const modelActionLabel = find('.demo-action-model-label');
+  const heroPhotoHit = find('.demo-hero-photo-hit');
+  const guide = find('.demo-guide');
+  const guideTrigger = find('.demo-guide-trigger');
+  const guideClose = find('.demo-guide-close');
   const close = find('.demo-collapse');
   const controlsBar = find('.demo-controls');
   const hint = find('.demo-disclaimer');
@@ -63,8 +103,10 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
   const aboutClose = find('.demo-about-close');
   const photoPanel = find('.demo-photos');
   const xrayPanel = find('.demo-xray');
-  const tools = dialog.querySelector('.demo-tools');
+  const centerLoading = find('.demo-center-loading');
   const tabs = [...phone.querySelectorAll('.demo-tabs button')];
+  const modelTabBtn = find('.demo-tabs button[data-tab="model"]');
+  const modelTabLabel = modelTabBtn.querySelector('.demo-tab-label');
   const canvas = state.renderer.domElement;
   const gestures = new DemoGesture();
   const camera = new THREE.PerspectiveCamera(32, 1, .01, 1000);
@@ -74,25 +116,120 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
   let transition = null;
   const inlineOffset = .235;
   let frameOffset = inlineOffset;
-  let tab = 'model', aboutOpen = false, lastProduct;
+  let heroMode = 'photo', guideDismissed = false, photoView = 'overview';
+  let tab = 'model', aboutOpen = false;
   let sampleMaterials, sampleLoading = false;
+  let loadingEnabled = true, loadingDurationMs = 2000;
+  let pendingLoading = null;
+
+  function clearLoadingUI() {
+    centerLoading.hidden = true;
+    modelTabBtn.classList.remove('is-tab-loading');
+    modelTabLabel.textContent = '3D外观';
+    modelActionBtn.classList.remove('is-hero-loading');
+    modelActionLabel.textContent = '3D外观';
+  }
+
+  function cancelLoading() {
+    if (!pendingLoading) return;
+    clearTimeout(pendingLoading.showTimer);
+    clearTimeout(pendingLoading.doneTimer);
+    cancelAnimationFrame(pendingLoading.rafId);
+    pendingLoading = null;
+    clearLoadingUI();
+  }
+
+  function finishLoadingImmediately() {
+    if (!pendingLoading) return;
+    const { onComplete } = pendingLoading;
+    cancelLoading();
+    onComplete();
+  }
+
+  function runLoadingTask({ type, onShow, onProgress, onComplete }) {
+    cancelLoading();
+    if (!loadingEnabled || loadingDurationMs <= 0) {
+      onComplete();
+      return;
+    }
+    const total = loadingDurationMs;
+    const delay = Math.min(LOADING_SHOW_DELAY_MS, total);
+    const task = { type, onComplete, showTimer: 0, doneTimer: 0, rafId: 0 };
+    pendingLoading = task;
+
+    if (total > delay) {
+      task.showTimer = window.setTimeout(() => {
+        if (pendingLoading !== task) return;
+        onShow?.();
+        if (onProgress) {
+          const visibleStart = performance.now();
+          const visibleSpan = Math.max(1, total - delay);
+          const tick = () => {
+            if (pendingLoading !== task) return;
+            const ratio = Math.min(1, (performance.now() - visibleStart) / visibleSpan);
+            onProgress(ratio);
+            if (ratio < 1) task.rafId = requestAnimationFrame(tick);
+          };
+          task.rafId = requestAnimationFrame(tick);
+        }
+      }, delay);
+    }
+
+    task.doneTimer = window.setTimeout(() => {
+      if (pendingLoading !== task) return;
+      cancelLoading();
+      onComplete();
+    }, total);
+  }
+
+  function positionHeroPill(instant = false) {
+    const activeBtn = heroMode === '3d' ? modelActionBtn : photoActionBtn;
+    if (!activeBtn || !heroPill) return;
+    if (instant) detailActions.classList.add('no-pill-anim');
+    heroPill.style.width = `${activeBtn.offsetWidth}px`;
+    heroPill.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+    if (instant) {
+      heroPill.getBoundingClientRect();
+      detailActions.classList.remove('no-pill-anim');
+    }
+  }
+
+  function syncLoadingControls() {
+    loadingConfig.dataset.enabled = String(loadingEnabled);
+    loadingToggle.setAttribute('aria-checked', String(loadingEnabled));
+    durationButtons.forEach(button => {
+      button.setAttribute('aria-pressed', String(Number(button.dataset.loadingMs) === loadingDurationMs));
+    });
+  }
 
   function syncView() {
-    const onList = phone.dataset.screen === 'list';
     const onModel = tab === 'model';
-    list.hidden = !onList;
-    detail.inert = onList || expanded;
-    host.inert = onList || (expanded && !onModel) || aboutOpen;
+    const show3dInline = heroMode === '3d';
+    phone.dataset.screen = 'detail';
+    phone.dataset.hero = heroMode;
+    phone.dataset.tab = tab;
+    phone.dataset.photoView = photoView;
+    phone.classList.toggle('is-about-open', aboutOpen);
+    detail.inert = expanded;
+    host.inert = (!expanded && !show3dInline) || (expanded && !onModel) || aboutOpen;
     controlsBar.inert = !expanded || aboutOpen;
     hint.inert = !expanded || !onModel || aboutOpen;
     about.inert = !aboutOpen;
     tools.inert = aboutOpen;
     photoPanel.inert = !expanded || tab !== 'photo';
     xrayPanel.inert = !expanded || tab !== 'xray';
-    phone.dataset.tab = tab;
-    phone.classList.toggle('is-about-open', aboutOpen);
+    guide.hidden = guideDismissed || heroMode !== 'photo' || expanded;
+    photoActionBtn.setAttribute('aria-pressed', String(heroMode === 'photo'));
+    modelActionBtn.setAttribute('aria-pressed', String(heroMode === '3d'));
     hint.setAttribute('aria-expanded', String(aboutOpen));
     tabs.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.tab === tab)));
+    positionHeroPill();
+  }
+
+  function dismissGuide() {
+    if (guideDismissed) return;
+    guideDismissed = true;
+    syncView();
   }
 
   function setAbout(value) {
@@ -102,26 +239,106 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
     (value ? aboutClose : hint).focus({ preventScroll: true });
   }
 
-  function selectTab(value, focus = false) {
+  function selectTab(value, focus = false, subView = null) {
     const fromAbout = aboutOpen;
     aboutOpen = false;
     tab = value;
+    if (subView) photoView = subView;
     gestures.reset();
     syncView();
     if (focus || fromAbout) tabs.find(button => button.dataset.tab === value).focus({ preventScroll: true });
   }
 
-  function showList() {
-    phone.dataset.screen = 'list';
-    syncView();
-    (lastProduct || find('[data-product]')).focus({ preventScroll: true });
+  function requestSelectTab(targetTab, focus = false, subView = null) {
+    if (targetTab === 'model' && tab !== 'model') {
+      if (pendingLoading?.type === 'tab-to-model') return;
+      runLoadingTask({
+        type: 'tab-to-model',
+        onShow() {
+          modelTabBtn.classList.add('is-tab-loading');
+          modelTabLabel.textContent = '加载中';
+        },
+        onComplete() {
+          selectTab('model', focus);
+        },
+      });
+      return;
+    }
+    cancelLoading();
+    selectTab(targetTab, focus, subView);
   }
 
-  function showDetail(event) {
-    lastProduct = event.currentTarget;
-    phone.dataset.screen = 'detail';
+  function requestEnterSmall3D() {
+    guideDismissed = true;
     syncView();
-    host.focus({ preventScroll: true });
+    if (heroMode === '3d') return;
+    if (pendingLoading?.type === 'enter-small') return;
+    runLoadingTask({
+      type: 'enter-small',
+      onShow() {
+        modelActionBtn.classList.add('is-hero-loading');
+        modelActionLabel.textContent = '0%';
+      },
+      onProgress(ratio) {
+        modelActionLabel.textContent = `${Math.min(99, Math.round(ratio * 99))}%`;
+      },
+      onComplete() {
+        heroMode = '3d';
+        syncView();
+        host.focus({ preventScroll: true });
+      },
+    });
+  }
+
+  function requestExpandToModel() {
+    if (expanded || transition || pendingLoading?.type === 'small-to-full') return;
+    guideDismissed = true;
+    runLoadingTask({
+      type: 'small-to-full',
+      onShow() {
+        centerLoading.dataset.position = 'small';
+        centerLoading.hidden = false;
+      },
+      onComplete() {
+        heroMode = '3d';
+        selectTab('model');
+        setExpanded(true);
+        host.focus({ preventScroll: true });
+      },
+    });
+  }
+
+  function openFullscreenMedia(targetTab, subView = null) {
+    cancelLoading();
+    guideDismissed = true;
+    selectTab(targetTab, false, subView);
+    setExpanded(true);
+    tabs.find(item => item.dataset.tab === targetTab)?.focus({ preventScroll: true });
+  }
+
+  function requestCollapse() {
+    if (!expanded || transition) return;
+    if (tab === 'model') {
+      if (pendingLoading?.type === 'full-to-small') return;
+      runLoadingTask({
+        type: 'full-to-small',
+        onShow() {
+          centerLoading.dataset.position = 'full';
+          centerLoading.hidden = false;
+        },
+        onComplete() {
+          heroMode = '3d';
+          setExpanded(false);
+          selectTab('model');
+          positionHeroPill(true);
+          host.focus({ preventScroll: true });
+        },
+      });
+      return;
+    }
+    cancelLoading();
+    setExpanded(false);
+    positionHeroPill(true);
   }
 
   function loadSampleTextures() {
@@ -245,7 +462,11 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
   }
   new ResizeObserver(() => {
     const r = renderLayer.getBoundingClientRect();
-    if (active && !transition && (r.width !== lastWidth || r.height !== lastHeight)) { resize(); rememberSize(); }
+    if (active && !transition && (r.width !== lastWidth || r.height !== lastHeight)) {
+      resize();
+      rememberSize();
+      positionHeroPill(true);
+    }
   }).observe(renderLayer);
 
   function setExpanded(value) {
@@ -305,51 +526,152 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
     }
     rememberSize();
   }
+
   // Capture lets expansion happen before OrbitControls handles pinch movement.
-  host.addEventListener('pointerdown', e => { if (!transition && e.button === 0) gestures.down(e); }, true);
-  host.addEventListener('pointermove', e => { if (!transition && gestures.move(e) && !expanded) setExpanded(true); }, true);
-  host.addEventListener('pointerup', e => { if (!transition && gestures.up(e) && !expanded) setExpanded(true); }, true);
+  host.addEventListener('pointerdown', e => {
+    if (!transition && !pendingLoading && e.button === 0) gestures.down(e);
+  }, true);
+  host.addEventListener('pointermove', e => {
+    if (!transition && !pendingLoading && gestures.move(e) && !expanded && heroMode === '3d') requestExpandToModel();
+  }, true);
+  host.addEventListener('pointerup', e => {
+    if (!transition && !pendingLoading && gestures.up(e) && !expanded && heroMode === '3d') requestExpandToModel();
+  }, true);
   host.addEventListener('pointercancel', e => gestures.up(e, true), true);
   host.addEventListener('lostpointercapture', e => gestures.up(e, true), true);
   host.addEventListener('wheel', e => {
+    if (!expanded && heroMode !== '3d') return;
     e.preventDefault();
-    if (!transition && !expanded) setExpanded(true);
+    if (!transition && !expanded && !pendingLoading) requestExpandToModel();
   }, { passive: false, capture: true });
   host.addEventListener('keydown', e => {
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpanded(true); }
+    if ((e.key === 'Enter' || e.key === ' ') && !expanded && heroMode === '3d') {
+      e.preventDefault();
+      requestExpandToModel();
+    }
   });
-  phone.querySelectorAll('[data-product]').forEach(button => button.addEventListener('click', showDetail));
-  phone.querySelectorAll('[data-open-tab]').forEach(button => button.addEventListener('click', () => {
-    selectTab(button.dataset.openTab);
-    setExpanded(true);
-    (tab === 'model' ? host : tabs.find(item => item.dataset.tab === tab)).focus({ preventScroll: true });
+
+  // Detail hero photo click -> fullscreen real photo (overview, 图1)
+  heroPhotoHit.addEventListener('click', () => openFullscreenMedia('photo', 'overview'));
+
+  // Redrawn hero tab bar clicks
+  phone.querySelectorAll('[data-hero-action]').forEach(button => {
+    button.addEventListener('click', () => {
+      const action = button.dataset.heroAction;
+      if (action === 'photo') {
+        cancelLoading();
+        if (heroMode === '3d') {
+          heroMode = 'photo';
+          syncView();
+        } else {
+          openFullscreenMedia('photo', 'overview');
+        }
+        return;
+      }
+      if (action === 'detail-photo') {
+        openFullscreenMedia('photo', 'detail');
+        return;
+      }
+      if (action === 'xray') {
+        openFullscreenMedia('xray');
+        return;
+      }
+      if (action === 'model') {
+        if (heroMode !== '3d') requestEnterSmall3D();
+        else requestExpandToModel();
+      }
+    });
+  });
+
+  // Onboarding guide clicks
+  guideTrigger.addEventListener('click', () => requestEnterSmall3D());
+  guideClose.addEventListener('click', e => {
+    e.stopPropagation();
+    dismissGuide();
+  });
+
+  // Photo screen top sub-tabs (概括 图1 ↔ 细节 图2)
+  phone.querySelectorAll('[data-photo-subtab]').forEach(button => {
+    button.addEventListener('click', () => {
+      photoView = button.dataset.photoSubtab;
+      syncView();
+    });
+  });
+
+  // Fullscreen real bottom tabs & controls
+  tabs.forEach(button => button.addEventListener('click', () => {
+    const target = button.dataset.tab;
+    requestSelectTab(target, false, target === 'photo' ? 'overview' : null);
   }));
-  tabs.forEach(button => button.addEventListener('click', () => selectTab(button.dataset.tab)));
-  close.addEventListener('click', collapse);
+  close.addEventListener('click', () => requestCollapse());
   hint.addEventListener('click', () => setAbout(true));
   aboutClose.addEventListener('click', () => setAbout(false));
   find('.demo-info-scrim').addEventListener('click', () => setAbout(false));
-  find('.demo-about-photo').addEventListener('click', () => selectTab('photo'));
-  find('.demo-xray-link').addEventListener('click', () => selectTab('photo', true));
-  find('.demo-list-back').addEventListener('click', exit);
-  find('.demo-detail-back').addEventListener('click', showList);
+  find('.demo-about-photo').addEventListener('click', () => requestSelectTab('photo', false, 'overview'));
+  find('.demo-xray-link').addEventListener('click', () => requestSelectTab('photo', true, 'overview'));
+  find('.demo-detail-back').addEventListener('click', exit);
   dialog.querySelector('.demo-exit').addEventListener('click', exit);
+
+  // Loading simulation debug panel controls
+  loadingToggle.addEventListener('click', () => {
+    loadingEnabled = !loadingEnabled;
+    syncLoadingControls();
+    if (!loadingEnabled && pendingLoading) finishLoadingImmediately();
+  });
+  durationButtons.forEach(button => {
+    button.addEventListener('click', () => {
+      loadingDurationMs = Number(button.dataset.loadingMs);
+      syncLoadingControls();
+    });
+  });
+
+  // Circular translucent light-blue operation cursor inside the device mockup
+  function hideTouchCursor() {
+    touchCursor.classList.remove('is-visible', 'is-pressed');
+    device.classList.remove('has-touch-cursor');
+  }
+
+  function updateTouchCursor(e) {
+    if (!active || e.pointerType !== 'mouse') {
+      hideTouchCursor();
+      return;
+    }
+    const rect = device.getBoundingClientRect();
+    const inside =
+      e.clientX >= rect.left && e.clientX <= rect.right &&
+      e.clientY >= rect.top && e.clientY <= rect.bottom;
+    if (!inside) {
+      hideTouchCursor();
+      return;
+    }
+    touchCursor.style.transform = `translate3d(${e.clientX - rect.left}px, ${e.clientY - rect.top}px, 0)`;
+    touchCursor.classList.add('is-visible');
+    device.classList.add('has-touch-cursor');
+  }
+
+  window.addEventListener('pointermove', updateTouchCursor, true);
+  window.addEventListener('pointerdown', e => {
+    if (!active || e.pointerType !== 'mouse') return;
+    updateTouchCursor(e);
+    if (touchCursor.classList.contains('is-visible')) touchCursor.classList.add('is-pressed');
+  }, true);
+  window.addEventListener('pointerup', () => touchCursor.classList.remove('is-pressed'), true);
+  window.addEventListener('pointercancel', hideTouchCursor, true);
+  window.addEventListener('blur', hideTouchCursor);
+  document.addEventListener('mouseleave', hideTouchCursor);
+
   dialog.addEventListener('cancel', e => {
     e.preventDefault();
     if (aboutOpen) setAbout(false);
-    else if (expanded) collapse();
-    else if (phone.dataset.screen === 'detail') showList();
+    else if (pendingLoading) cancelLoading();
+    else if (expanded) requestCollapse();
+    else if (!guideDismissed && heroMode === 'photo') dismissGuide();
     else exit();
   });
 
-  function collapse() {
-    setExpanded(false);
-    selectTab('model');
-    host.focus({ preventScroll: true });
-  }
-
   function open() {
     if (active || !state.modelRoot) return;
+    cancelLoading();
     savedFocus = document.activeElement;
     previousSize = state.renderer.getSize(new THREE.Vector2());
     previousAlpha = state.renderer.getClearAlpha();
@@ -358,16 +680,17 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
     app.inert = true;
     state.controls.enabled = false;
     active = true; expanded = false;
-    tab = 'model'; aboutOpen = false; lastProduct = null;
+    heroMode = 'photo'; guideDismissed = false; photoView = 'overview';
+    tab = 'model'; aboutOpen = false;
     frameOffset = inlineOffset;
     transition = null;
     phone.classList.remove('is-expanded'); close.hidden = true;
     host.setAttribute('aria-expanded', 'false');
     host.setAttribute('aria-label', '旋转手机，点击或双指放大进入全屏');
-    gestures.reset(); syncSku();
-    phone.dataset.screen = 'list';
+    gestures.reset(); syncSku(); syncLoadingControls();
     syncView();
     dialog.showModal();
+    requestAnimationFrame(() => positionHeroPill(true));
     loadSampleTextures();
     renderLayer.append(canvas);
     controls = new OrbitControls(camera, host);
@@ -381,10 +704,12 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
     camera.lookAt(controls.target);
     model = state.modelRoot;
     resize(false); fit(); rememberSize();
-    showList();
+    photoActionBtn.focus({ preventScroll: true });
   }
   function exit() {
     if (!active) return;
+    hideTouchCursor();
+    cancelLoading();
     transition = null;
     controls.dispose(); gestures.reset();
     canvas.style.touchAction = 'none';
@@ -404,7 +729,7 @@ export function createImmersiveDemo({ state, viewport, skuSelect, onSkuChange })
     animateTransition();
     if (model !== state.modelRoot) { model = state.modelRoot; fit(); }
     if (select.value !== skuSelect.value || select.disabled !== skuSelect.disabled) syncSku();
-    if (phone.dataset.screen === 'list') return;
+    if (!expanded && phone.dataset.hero === 'photo') return;
     const swaps = applySampleTextures();
     const background = state.scene.background;
     const helpers = [state.grid, state.axes].filter(Boolean).map(object => [object, object.visible]);

@@ -8,7 +8,7 @@ import { MeshStandardMaterial, Texture } from 'three';
 // DOM setup. Only the UI refresh is stubbed; material and texture objects are real.
 const source = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
 function productionFunction(name) {
-  const match = source.match(new RegExp(`^function ${name}\\([^]*?^}`, 'm'));
+  const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`, 'm'));
   assert.ok(match, `Production function ${name} exists`);
   return match[0];
 }
@@ -89,4 +89,124 @@ test('SKU A -> B -> cached A updates all three back materials and restores missi
   for (const record of state.materialRecords.values()) context.restoreRecordTexture(record, 'map');
   materials.forEach((m, i) => assert.equal(m.map, originals[i]));
   assert.equal(disposed, 0, 'shared cached textures must remain alive during switching/restoring');
+});
+
+test('switching models retains each model SKU list and active SKU independently', async () => {
+  const state = {
+    modelId: null,
+    sourceLabel: '',
+    materialRecords: new Map(),
+    originalTextures: new Map(),
+    modelDetailGroup: null,
+    batchToken: 0,
+    batchBusy: false,
+    pendingSkuId: null,
+    skuSets: [],
+    skuSetById: new Map(),
+    modelSkuStates: new Map(),
+    activeSkuId: null,
+    skuCache: new Map(),
+    skuCacheClock: 0,
+    skuCacheBytes: 0,
+    textureDecodeTail: Promise.resolve(),
+  };
+  const detailWindow = { group: null, setGroup(next) { this.group = next; } };
+  const errors = [];
+  const context = vm.createContext({
+    state,
+    detailWindow,
+    isDetailImage: (file) => /^detal/i.test(file.name || ''),
+    loadTextureFromSource: async (file) => {
+      const texture = new Texture();
+      texture.name = file.webkitRelativePath || file.name;
+      return texture;
+    },
+    refreshMaterialCard() {},
+    renderSkuPanel() {},
+    setBatchBusy(busy) { state.batchBusy = Boolean(busy); },
+    setBatchPickerHint() {},
+    setLoadState() {},
+    setFooterStatus() {},
+    hideError() {},
+    showError(error) { errors.push(error); },
+  });
+  const functions = [
+    'basename', 'batchFilePath', 'batchPathSegments', 'segmentLooksLikeTextureDimension',
+    'batchGroupInfo', 'estimateTextureBytes', 'materialDisplayName', 'normalizeFaceText',
+    'nameTokens', 'aliasMatches', 'findFaceMatches', 'normalizeFaceName', 'findSlotMatches',
+    'parseTextureFile', 'isImageFile', 'getMaterialKey', 'rememberOriginalMaterials',
+    'enqueueTextureDecode', 'assignTexture', 'clearTextureImport', 'getBatchTargetRecords',
+    'getSkuTargetKey', 'makeSkuGroups', 'classifySkuGroup', 'touchSkuCache',
+    'textureIsReferenced', 'disposeSkuCacheEntry', 'evictSkuCacheIfNeeded', 'clearSkuCaches',
+    'isSkuCachedTexture', 'skuCacheEntryFor', 'restoreRecordTexture', 'applySkuTextureSet',
+    'makeSkuCancellation', 'ensureSkuTextures', 'activateSkuSet', 'clearSkuState',
+    'restoreModelSkuState', 'handleBatchFiles', 'resetMaterialTextures',
+  ];
+  vm.runInContext([
+    source.slice(source.indexOf('const MATERIAL_FACE_ORDER'), source.indexOf('const BATCH_DEFAULT_HINT')),
+    source.slice(source.indexOf('const SKU_CACHE_MAX_ENTRIES'), source.indexOf('const HELPER_LIGHT_DEFAULTS')),
+    source.slice(source.indexOf('const TEXTURE_SLOTS ='), source.indexOf('const SLOT_LABELS')),
+    ...functions.map(productionFunction),
+  ].join('\n'), context);
+
+  const file = (webkitRelativePath) => ({
+    name: webkitRelativePath.split('/').pop(),
+    webkitRelativePath,
+    type: 'image/png',
+  });
+  const loadFreshModel = async (id, label) => {
+    state.modelId = id;
+    state.sourceLabel = label;
+    context.clearSkuState({ restore: true });
+    const mats = ['front', 'back'].map(name => new MeshStandardMaterial({ name, map: new Texture() }));
+    const originals = mats.map(m => m.map);
+    context.rememberOriginalMaterials(mats);
+    if (state.modelSkuStates.has(id)) await context.restoreModelSkuState(state.modelSkuStates.get(id));
+    return { mats, originals };
+  };
+
+  // Model A imports 2 SKUs and switches to SKU2.
+  const a1 = await loadFreshModel('model-a', 'iPhone17ProMax.glb');
+  await context.handleBatchFiles([
+    file('pmax/1/front.png'), file('pmax/1/back.png'),
+    file('pmax/2/front.png'), file('pmax/2/back.png'), file('pmax/2/detal_01.png'),
+  ]);
+  await context.activateSkuSet('sku-2');
+  assert.equal(a1.mats[1].map.name, 'pmax/2/back.png');
+  assert.equal(detailWindow.group?.id, 'sku-2');
+
+  // Switch to Model B: stays on its own original textures (no cross-contamination).
+  const b1 = await loadFreshModel('model-b', 'iPhone17Pro.glb');
+  assert.equal(state.skuSets.length, 0);
+  assert.equal(b1.mats[0].map, b1.originals[0]);
+  assert.equal(b1.mats[1].map, b1.originals[1]);
+  assert.equal(detailWindow.group, null);
+
+  // Model B imports its own SKU folder.
+  await context.handleBatchFiles([file('pro/1/front.png'), file('pro/1/back.png')]);
+  assert.equal(b1.mats[1].map.name, 'pro/1/back.png');
+
+  // Switch back to Model A: restores Model A's 2 SKUs and active SKU2 + detail images.
+  const a2 = await loadFreshModel('model-a', 'iPhone17ProMax.glb');
+  assert.equal(state.skuSets.length, 2);
+  assert.equal(state.activeSkuId, 'sku-2');
+  assert.equal(a2.mats[0].map.name, 'pmax/2/front.png');
+  assert.equal(a2.mats[1].map.name, 'pmax/2/back.png');
+  assert.equal(detailWindow.group?.id, 'sku-2');
+
+  // Reset Model A: clears only Model A's saved state; Model B remains intact.
+  context.resetMaterialTextures();
+  assert.equal(a2.mats[1].map, a2.originals[1]);
+  assert.equal(state.modelSkuStates.has('model-a'), false);
+  assert.equal(state.modelSkuStates.has('model-b'), true);
+
+  const b2 = await loadFreshModel('model-b', 'iPhone17Pro.glb');
+  assert.equal(state.skuSets.length, 1);
+  assert.equal(state.activeSkuId, 'sku-1');
+  assert.equal(b2.mats[1].map.name, 'pro/1/back.png');
+
+  const a3 = await loadFreshModel('model-a', 'iPhone17ProMax.glb');
+  assert.equal(state.skuSets.length, 0);
+  assert.equal(a3.mats[1].map, a3.originals[1]);
+  assert.deepEqual(errors, []);
 });
